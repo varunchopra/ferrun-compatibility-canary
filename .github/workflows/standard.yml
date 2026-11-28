@@ -92,6 +92,7 @@ jobs:
           printf '%s\n' "$PAYLOAD" > payload.txt
           printf '%s\n' "$PAYLOAD" > cache/value.txt
       - name: Upload artifact
+        id: artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: standard-${{ github.run_id }}
@@ -99,29 +100,90 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Uploads can finish before the REST index lists them; wait before downloading.
-      - name: Wait for artifact index
+      # GitHub can list a finalized upload before its ZIP endpoint returns a
+      # redirect. Wait for both signals before the real download checks the bytes.
+      - name: Wait for artifact download
         env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
           ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           node --input-type=module <<'JS'
+          import {setTimeout as wait} from 'node:timers/promises';
 
-          const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/artifacts`;
-          const name = `standard-${process.env.GITHUB_RUN_ID}`;
-          for (let attempt = 0; attempt < 30; attempt++) {
-            const response = await fetch(url, {headers: {Authorization: `Bearer ${process.env.ARTIFACT_TOKEN}`, Accept: 'application/vnd.github+json'}});
-            if (!response.ok) throw new Error(`Artifact index returned HTTP ${response.status}`);
-            const record = await response.json();
-            if (record.artifacts.some(artifact => artifact.name === name)) process.exit(0);
-            await new Promise(resolve => setTimeout(resolve, 1000));
+          const artifactId = process.env.ARTIFACT_ID;
+          if (!/^[1-9]\d*$/.test(artifactId)) throw new Error('Upload did not return an artifact ID');
+
+          const actions = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/actions`;
+          const indexUrl = `${actions}/runs/${process.env.GITHUB_RUN_ID}/artifacts`;
+          const archiveUrl = `${actions}/artifacts/${artifactId}/zip`;
+          const timeoutMs = 30_000;
+          const signal = AbortSignal.timeout(timeoutMs);
+          const headers = {Authorization: `Bearer ${process.env.ARTIFACT_TOKEN}`, Accept: 'application/vnd.github+json'};
+          const transientStatuses = new Set([429, 500, 502, 503, 504]);
+          const transientNetworkCodes = new Set([
+            'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
+            'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+          ]);
+
+          // Both GETs share the readiness deadline, including any Retry-After delay.
+          async function readGitHub(url, read, redirect = 'follow') {
+            for (;;) {
+              let delayMs = 1000;
+              try {
+                const response = await fetch(url, {headers, signal, redirect});
+                if (!transientStatuses.has(response.status)) return await read(response);
+
+                const retryAfter = response.headers.get('retry-after');
+                if (retryAfter !== null) {
+                  const retryAfterMs = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+                  if (!Number.isNaN(retryAfterMs)) delayMs = Math.min(timeoutMs, Math.max(delayMs, retryAfterMs));
+                }
+                await response.body?.cancel();
+              } catch (error) {
+                if (!transientNetworkCodes.has(error.code ?? error.cause?.code)) throw error;
+              }
+              await wait(delayMs, undefined, {signal});
+            }
           }
-          throw new Error('The uploaded artifact did not appear in its run index');
+
+          async function indexListsArtifact(response) {
+            if (!response.ok) {
+              await response.body?.cancel();
+              throw new Error(`Artifact index returned HTTP ${response.status}`);
+            }
+            const index = await response.json();
+            return index.artifacts.some(artifact => String(artifact.id) === artifactId);
+          }
+
+          async function zipHasRedirect(response) {
+            // Leave the signed URL and the download to the pinned action.
+            await response.body?.cancel();
+            if (response.status === 302 && response.headers.has('location')) return true;
+            if (response.status === 404) return false;
+            throw new Error(`Artifact ZIP endpoint returned HTTP ${response.status} without a usable redirect`);
+          }
+
+          let listed = false;
+          try {
+            while (!await readGitHub(indexUrl, indexListsArtifact)) {
+              await wait(1000, undefined, {signal});
+            }
+            listed = true;
+            while (!await readGitHub(archiveUrl, zipHasRedirect, 'manual')) {
+              await wait(1000, undefined, {signal});
+            }
+          } catch (error) {
+            if (!signal.aborted || !['AbortError', 'TimeoutError'].includes(error.name)) throw error;
+            const pending = listed ? 'a ZIP download redirect' : 'an entry in its run index';
+            throw new Error(`Artifact ${artifactId} did not get ${pending} within 30 seconds`, {cause: error});
+          }
           JS
       - name: Download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: standard-${{ github.run_id }}
           path: downloaded
+          # Use the same REST download path as the readiness check.
           github-token: ${{ github.token }}
       - name: Save cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
